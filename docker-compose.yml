@@ -1,0 +1,20 @@
+services:
+  forwarder-demo:
+    build: .
+    image: forwarder-demo:latest
+    container_name: forwarder-demo
+    ports:
+      - "8080:8080"       # 演练页
+      - "15000:15000/udp" # 两路样例的目标接收端口
+    environment:
+      WEB_PORT: "8080"
+      RECV_PORT: "15000"
+      FORWARD_PORT: "15001"
+      SOURCE_A_PORT: "16101"
+      SOURCE_B_PORT: "16102"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/state', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3

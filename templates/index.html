@@ -1,0 +1,525 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>序号转发演练 · UDP 双路 → 单一监控端</title>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #172029; --line: #263341; --text: #d8e2ea;
+    --muted: #8b9bab; --accent: #4fb3ff; --ok: #5fd68a; --warn: #f0b45c;
+    --err: #ff7b72;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, "Segoe UI", "Noto Sans SC", sans-serif; }
+  header { padding: 18px 24px 10px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 18px; margin: 0 0 6px; font-weight: 600; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 16px 24px 48px;
+    display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); }
+  section { background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 14px 16px; min-width: 0; }
+  section h2 { font-size: 14px; margin: 0 0 10px; font-weight: 600;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .full { grid-column: 1 / -1; }
+  label { display: block; color: var(--muted); font-size: 12px; margin: 8px 0 4px; }
+  input, select, textarea, button { font: inherit; }
+  input, select, textarea { width: 100%; padding: 7px 9px; color: var(--text);
+    background: #0d1218; border: 1px solid var(--line); border-radius: 7px; }
+  textarea { resize: vertical; min-height: 60px; }
+  button { padding: 7px 12px; border-radius: 7px; border: 1px solid var(--line);
+    background: #1e2a36; color: var(--text); cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #16507a; border-color: #2a7cba; }
+  button.danger { background: #5a2320; border-color: #8b3a34; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; }
+  .row > * { flex: 1 1 120px; }
+  .row > .shrink { flex: 0 0 auto; }
+  .meta { color: var(--muted); font-size: 12px; margin-top: 8px; word-break: break-all; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .kv { background: #0d1218; border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; min-width: 0; }
+  .kv .k { color: var(--muted); font-size: 11px; }
+  .kv .v { font-variant-numeric: tabular-nums; font-weight: 600; font-size: 16px;
+    overflow: hidden; text-overflow: ellipsis; }
+  .badge { display: inline-block; padding: 1px 7px; border-radius: 999px;
+    font-size: 11px; border: 1px solid var(--line); color: var(--muted); }
+  .badge.ok { color: var(--ok); border-color: #2f6b46; }
+  .badge.warn { color: var(--warn); border-color: #7a5a26; }
+  .badge.err { color: var(--err); border-color: #7a2d2d; }
+  .badge.wait { color: var(--accent); border-color: #2a5f88; }
+  .bar { height: 8px; border-radius: 5px; background: #0d1218;
+    border: 1px solid var(--line); overflow: hidden; margin: 8px 0 4px; }
+  .bar > div { height: 100%; background: var(--accent); transition: width .2s; }
+  .bar > div.full { background: var(--err); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px;
+    font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 5px 7px; border-bottom: 1px solid #1d2833;
+    vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; }
+  td.mono { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; }
+  .scroll { max-height: 260px; overflow: auto; }
+  .empty { color: var(--muted); padding: 10px 4px; font-size: 12px; }
+  .toast { position: fixed; right: 18px; bottom: 18px; max-width: 420px;
+    background: #1b2632; border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    border-radius: 8px; padding: 10px 14px; font-size: 13px; box-shadow: 0 8px 24px #0008;
+    opacity: 0; transform: translateY(8px); transition: .2s; pointer-events: none; }
+  .toast.show { opacity: 1; transform: none; }
+  .toast.err { border-left-color: var(--err); }
+  .toast.ok { border-left-color: var(--ok); }
+  .events .text { color: var(--text); }
+  .lv { font-size: 11px; padding: 0 6px; border-radius: 4px; }
+  .lv.ok { background: #14351f; color: var(--ok); }
+  .lv.info { background: #182634; color: var(--accent); }
+  .lv.warn { background: #37290f; color: var(--warn); }
+  .lv.error { background: #3a1717; color: var(--err); }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>序号转发演练 · 两路 UDP → 单一监控端</h1>
+  <div class="sub" id="endpoints">正在读取端点…</div>
+</header>
+
+<div class="wrap">
+  <section>
+    <h2>轮次与配置</h2>
+    <div class="row" style="margin-bottom:8px">
+      <button class="primary shrink" id="btn-start">开始新一轮</button>
+      <button class="danger shrink" id="btn-end">结束本轮</button>
+      <button class="shrink" id="btn-reset">重置演练</button>
+    </div>
+    <div class="grid2">
+      <div class="kv"><div class="k">当前轮次</div><div class="v" id="s-round">—</div></div>
+      <div class="kv"><div class="k">期望序号</div><div class="v" id="s-expected">—</div></div>
+    </div>
+    <label for="in-buffer">缓冲条数上限（1–200）</label>
+    <input id="in-buffer" type="number" min="1" max="200" step="1">
+    <label for="in-timeout">缺号等待时限（毫秒，50–60000）</label>
+    <input id="in-timeout" type="number" min="50" max="60000" step="10">
+    <label for="in-policy">缓冲满时策略</label>
+    <select id="in-policy">
+      <option value="drop">丢弃新到报文（drop）</option>
+      <option value="skip">提前跳号（skip）</option>
+    </select>
+    <div class="row" style="margin-top:10px">
+      <button class="primary shrink" id="btn-config">保存配置</button>
+    </div>
+    <div class="hint">配置在下一轮开始时生效更稳妥；当前轮内修改会立即作用于等待计时与满缓冲策略，缓冲上限不允许低于当前占用。</div>
+  </section>
+
+  <section>
+    <h2>从任一路发样例报文 <span class="badge" id="s-active">—</span></h2>
+    <div class="row">
+      <div style="flex:0 0 90px">
+        <label for="in-path">路径</label>
+        <select id="in-path"><option value="A">A 路</option><option value="B">B 路</option></select>
+      </div>
+      <div style="flex:0 0 auto">
+        <label>快捷填充</label>
+        <div class="row" style="gap:6px; flex-wrap:nowrap">
+          <button class="shrink" data-quick-a style="flex:1 1 auto">1,2,3,4,5</button>
+          <button class="shrink" data-quick-b style="flex:1 1 auto">3,1,2,5,4</button>
+        </div>
+      </div>
+    </div>
+    <label for="in-seqs">序号（逗号分隔，支持 6-9 范围；单批 ≤ {{ max_seq_batch }} 个）</label>
+    <input id="in-seqs" placeholder="例如 1,3,5 或 4-8">
+    <label for="in-payload">样例内容（可选）</label>
+    <input id="in-payload" placeholder="默认：样例 #序号">
+    <div class="row" style="margin-top:10px">
+      <button class="primary shrink" id="btn-send">发送</button>
+      <button class="shrink" id="btn-repeat">按序补发 1..n</button>
+    </div>
+    <div class="hint">同一个序号从 A/B 任一路发出都走同一接收端口；接收端按源端口区分路径。副本只占一条缓冲、最多交付一次。</div>
+  </section>
+
+  <section>
+    <h2>缓冲与缺号 <span class="badge" id="s-wait">—</span></h2>
+    <div class="bar"><div id="s-bar" style="width:0%"></div></div>
+    <div class="meta"><span id="s-buffer">0 / 0</span> · <span id="s-waitinfo">未等待</span></div>
+    <h2 style="margin-top:12px">待转发缓冲 <span class="badge" id="s-policy-badge">—</span></h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>序号</th><th>路径</th><th>收到时刻</th></tr></thead>
+        <tbody id="tbody-pending"><tr><td colspan="3" class="empty">缓冲为空</td></tr></tbody>
+      </table>
+    </div>
+    <h2 style="margin-top:12px">已记录缺号</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>缺失区间</th><th>条数</th></tr></thead>
+        <tbody id="tbody-gaps"><tr><td colspan="2" class="empty">暂无缺号</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>转发统计</h2>
+    <div class="grid2">
+      <div class="kv"><div class="k">收到报文</div><div class="v" id="t-received">0</div></div>
+      <div class="kv"><div class="k">已交付下游</div><div class="v" id="t-delivered">0</div></div>
+      <div class="kv"><div class="k">重复副本（忽略）</div><div class="v" id="t-duplicates">0</div></div>
+      <div class="kv"><div class="k">迟到旧报文（不转发）</div><div class="v" id="t-late">0</div></div>
+      <div class="kv"><div class="k">满缓冲丢包</div><div class="v" id="t-dropped">0</div></div>
+      <div class="kv"><div class="k">满缓冲跳号</div><div class="v" id="t-skips">0</div></div>
+      <div class="kv"><div class="k">累计缺号条数</div><div class="v" id="t-missing">0</div></div>
+      <div class="kv"><div class="k">缓冲峰值</div><div class="v" id="t-peak">0</div></div>
+      <div class="kv"><div class="k">发送失败</div><div class="v" id="t-sendfail">0</div></div>
+      <div class="kv"><div class="k">本轮发送 A / B</div><div class="v" id="t-sent">0 / 0</div></div>
+    </div>
+    <h2 style="margin-top:14px">历轮汇总</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>轮</th><th>交付</th><th>缺号</th><th>结束方式</th><th>弃置</th></tr></thead>
+        <tbody id="tbody-history"><tr><td colspan="5" class="empty">暂无历史</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="full">
+    <h2>下游监控端实收 <span class="badge" id="d-badge">—</span>
+      <button id="btn-clear-events" style="font-weight:400">清空事件日志</button></h2>
+    <div class="grid2">
+      <div class="kv"><div class="k">数据报总数（本轮）</div><div class="v" id="d-total">0</div></div>
+      <div class="kv"><div class="k">有效序号 / 唯一（本轮）</div><div class="v" id="d-valid">0 / 0</div></div>
+      <div class="kv"><div class="k">重复副本（有重发则非 0）</div><div class="v" id="d-dupes">0</div></div>
+      <div class="kv"><div class="k">倒序到达（应恒为 0）</div><div class="v" id="d-inv">0</div></div>
+    </div>
+    <div class="meta" id="d-gaps"></div>
+    <div class="row" style="margin-top:10px">
+      <div class="kv"><div class="k">实收明细（最新在前，最多留 400 条）</div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>序号</th><th>路径</th><th>轮次</th><th>转发时刻</th><th>内容</th></tr></thead>
+            <tbody id="tbody-down"><tr><td colspan="5" class="empty">暂无实收</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="full">
+    <h2>事件与原因 <span class="badge" id="e-count">0</span></h2>
+    <div class="scroll" style="max-height:300px">
+      <table class="events">
+        <thead><tr><th style="width:88px">时间</th><th style="width:60px">级别</th><th style="width:150px">类型</th><th>说明（含丢弃 / 跳号原因）</th></tr></thead>
+        <tbody id="tbody-events"><tr><td colspan="4" class="empty">暂无事件</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="full">
+    <h2>最近收到的上游报文</h2>
+    <div class="scroll" style="max-height:220px">
+      <table>
+        <thead><tr><th>序号</th><th>路径</th><th>来源</th><th>轮次</th><th>收到时刻</th></tr></thead>
+        <tbody id="tbody-input"><tr><td colspan="5" class="empty">暂无</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const toast = (msg, kind = "") => {
+  const el = $("toast");
+  el.textContent = msg;
+  el.className = "toast show " + kind;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.className = "toast " + kind; }, 3500);
+};
+const h = (tag, text, cls) => {
+  const el = document.createElement(tag);
+  if (text !== undefined && text !== null) el.textContent = String(text);
+  if (cls) el.className = cls;
+  return el;
+};
+const fmtTs = (v) => v ? new Date(v * 1000).toLocaleTimeString("zh-CN", { hour12: false }) + "." +
+  String(Math.round((v % 1) * 1000)).padStart(3, "0") : "—";
+const fmtRange = (g) => g.start === g.end ? String(g.start) : `${g.start}–${g.end}`;
+const levelName = { ok: "成功", info: "信息", warn: "告警", error: "错误" };
+
+async function api(path, body) {
+  const init = body === undefined ? {} : {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+  const res = await fetch(path, init);
+  let data = null;
+  try { data = await res.json(); } catch (_) { /* ignore */ }
+  if (!res.ok || !data || !data.ok) {
+    throw new Error((data && data.error) || `请求失败 (${res.status})`);
+  }
+  return data;
+}
+
+let latest = null;
+let configDirty = false;
+
+function fillConfig(cfg) {
+  if (configDirty) return;
+  $("in-buffer").value = cfg.max_buffer;
+  $("in-timeout").value = cfg.gap_timeout_ms;
+  $("in-policy").value = cfg.overflow_policy;
+}
+
+function renderPending(pending) {
+  const tbody = $("tbody-pending");
+  tbody.innerHTML = "";
+  if (!pending.length) {
+    const tr = h("tr");
+    const td = h("td", "缓冲为空", "empty");
+    td.colSpan = 3;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  for (const item of pending) {
+    const tr = h("tr");
+    tr.append(h("td", item.seq, "mono"), h("td", item.path || "—"),
+      h("td", fmtTs(item.received_at)));
+    tbody.appendChild(tr);
+  }
+}
+
+function renderGaps(gaps) {
+  const tbody = $("tbody-gaps");
+  tbody.innerHTML = "";
+  if (!gaps.length) {
+    const tr = h("tr"); tr.appendChild(h("td", "暂无缺号", "empty")).colSpan = 2;
+    tbody.appendChild(tr); return;
+  }
+  for (const g of gaps) {
+    tbody.appendChild(h("tr")).append(
+      h("td", fmtRange(g), "mono"),
+      h("td", g.end - g.start + 1));
+  }
+}
+
+function renderHistory(history) {
+  const tbody = $("tbody-history");
+  tbody.innerHTML = "";
+  if (!history.length) {
+    const tr = h("tr"); tr.appendChild(h("td", "暂无历史", "empty")).colSpan = 5;
+    tbody.appendChild(tr); return;
+  }
+  for (const s of [...history].reverse()) {
+    tbody.appendChild(h("tr")).append(
+      h("td", s.round), h("td", s.delivered), h("td", s.missing),
+      h("td", s.end_reason), h("td", s.pending_discarded));
+  }
+}
+
+function renderDown(down) {
+  const tbody = $("tbody-down");
+  tbody.innerHTML = "";
+  if (!down.records.length) {
+    const tr = h("tr"); tr.appendChild(h("td", "暂无实收", "empty")).colSpan = 5;
+    tbody.appendChild(tr); return;
+  }
+  for (const r of down.records) {
+    tbody.appendChild(h("tr")).append(
+      h("td", r.seq, "mono"), h("td", r.path || "—"), h("td", r.round ?? "—"),
+      h("td", fmtTs(r.received_at)),
+      h("td", r.payload === null || r.payload === undefined ? "—" : String(r.payload)));
+  }
+}
+
+function renderEvents(events) {
+  const tbody = $("tbody-events");
+  tbody.innerHTML = "";
+  $("e-count").textContent = String(events.length);
+  if (!events.length) {
+    const tr = h("tr"); tr.appendChild(h("td", "暂无事件", "empty")).colSpan = 4;
+    tbody.appendChild(tr); return;
+  }
+  for (const e of [...events].reverse()) {
+    tbody.appendChild(h("tr")).append(
+      h("td", fmtTs(e.ts), "mono"),
+      h("td", levelName[e.level] || e.level, "lv " + e.level),
+      h("td", e.kind, "mono"),
+      h("td", e.text, "text"));
+  }
+}
+
+function renderInput(items) {
+  const tbody = $("tbody-input");
+  tbody.innerHTML = "";
+  if (!items.length) {
+    const tr = h("tr"); tr.appendChild(h("td", "暂无", "empty")).colSpan = 5;
+    tbody.appendChild(tr); return;
+  }
+  for (const r of items) {
+    tbody.appendChild(h("tr")).append(
+      h("td", r.seq ?? "—", "mono"), h("td", r.path),
+      h("td", r.source, "mono"), h("td", r.round ?? "—"),
+      h("td", fmtTs(r.received_at)));
+  }
+}
+
+function render(state) {
+  latest = state;
+  const f = state.forwarder, cfg = f.config, st = f.stats;
+  $("endpoints").textContent =
+    `接收端 ${state.endpoints.receive} ← A ${state.endpoints.sources.A} / B ${state.endpoints.sources.B}` +
+    ` · 下游监听 ${state.endpoints.forward}`;
+
+  $("s-round").textContent = f.active ? `第 ${f.round} 轮` : (f.round ? `第 ${f.round} 轮（已结束）` : "未开始");
+  $("s-expected").textContent = f.active ? f.expected : "—";
+  const active = $("s-active");
+  active.textContent = f.active ? "进行中" : "未开始";
+  active.className = "badge " + (f.active ? "ok" : "warn");
+
+  fillConfig(cfg);
+  const pct = Math.min(100, Math.round((f.buffer_size / cfg.max_buffer) * 100));
+  const bar = $("s-bar");
+  bar.style.width = pct + "%";
+  bar.className = pct >= 100 ? "full" : "";
+  $("s-buffer").textContent = `${f.buffer_size} / ${cfg.max_buffer}`;
+  $("s-policy-badge").textContent = cfg.overflow_policy === "drop" ? "满则丢包" : "满则跳号";
+  $("s-policy-badge").className = "badge " + (cfg.overflow_policy === "drop" ? "warn" : "");
+
+  const w = f.waiting;
+  let waitText = "未等待缺号";
+  if (w.active) waitText = `等待缺号 ${f.expected}，剩余 ${w.remaining_ms} ms`;
+  else if (f.gaps.length) waitText = "等待已结束，缺号已记录";
+  $("s-waitinfo").textContent = waitText;
+  const wb = $("s-wait");
+  wb.textContent = w.active ? "等待中" : "空闲";
+  wb.className = "badge " + (w.active ? "wait" : "");
+
+  $("t-received").textContent = st.received;
+  $("t-delivered").textContent = st.delivered;
+  $("t-duplicates").textContent = st.duplicates;
+  $("t-late").textContent = st.late;
+  $("t-dropped").textContent = st.dropped_full;
+  $("t-skips").textContent = st.skips_full;
+  $("t-missing").textContent = st.missing;
+  $("t-peak").textContent = st.max_buffer_seen;
+  $("t-sendfail").textContent = st.send_failures;
+  $("t-sent").textContent = `${state.endpoints.sent.A} / ${state.endpoints.sent.B}`;
+
+  renderPending(f.pending);
+  renderGaps(f.gaps);
+  renderHistory(f.history);
+
+  const d = state.downstream;
+  $("d-total").textContent = d.total_datagrams;
+  $("d-valid").textContent = `${d.valid} / ${d.unique_seqs}`;
+  $("d-dupes").textContent = d.duplicates;
+  $("d-inv").textContent = d.inversions;
+  $("d-gaps").textContent = d.gaps.length
+    ? "下游发现序号空洞：" + d.gaps.map(g => fmtRange(g)).join("、")
+    : (d.valid ? "下游序号连续（自 1 起），无空洞" : "尚未收到转发报文");
+  const db = $("d-badge");
+  db.textContent = d.total_datagrams ? `已收 ${d.total_datagrams} 条` : "等待数据";
+  db.className = "badge " + (d.total_datagrams ? "ok" : "");
+
+  renderDown(d);
+  renderEvents(f.events);
+  renderInput(state.recent_input);
+}
+
+async function refresh() {
+  try {
+    const data = await api("/api/state");
+    render(data.state);
+  } catch (err) {
+    toast("读取状态失败：" + err.message, "err");
+  }
+}
+
+async function action(path, body, okMsg) {
+  try {
+    await api(path, body);
+    toast(okMsg, "ok");
+    await refresh();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
+$("btn-start").addEventListener("click", () =>
+  action("/api/round/start", {}, "已开始新一轮，序号从 1 起"));
+$("btn-end").addEventListener("click", () => {
+  if (!confirm("结束本轮？缓冲中未转发报文将被丢弃。")) return;
+  action("/api/round/end", {}, "本轮已结束");
+});
+$("btn-config").addEventListener("click", async () => {
+  configDirty = true;
+  const body = {
+    max_buffer: $("in-buffer").value,
+    gap_timeout_ms: $("in-timeout").value,
+    overflow_policy: $("in-policy").value,
+  };
+  try {
+    await api("/api/config", body);
+    configDirty = false;
+    toast("配置已保存", "ok");
+    await refresh();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+});
+$("in-buffer").addEventListener("input", () => { configDirty = true; });
+$("in-timeout").addEventListener("input", () => { configDirty = true; });
+$("in-policy").addEventListener("change", () => { configDirty = true; });
+
+$("btn-send").addEventListener("click", async () => {
+  const seqs = $("in-seqs").value.trim();
+  if (!seqs) { toast("请填写序号", "err"); return; }
+  const body = {
+    path: $("in-path").value,
+    seqs,
+    payload: $("in-payload").value,
+    round: latest ? latest.forwarder.round : null,
+  };
+  try {
+    const res = await api("/api/send", body);
+    const sent = res.sent.filter(r => r.ok).length;
+    const failed = res.failed.length;
+    toast(`已从 ${body.path} 路发出 ${sent} 个序号` + (failed ? `，失败 ${failed}` : ""),
+      failed ? "err" : "ok");
+    await refresh();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+});
+$("btn-repeat").addEventListener("click", async () => {
+  if (!latest || !latest.forwarder.active) { toast("请先开始新一轮", "err"); return; }
+  const expected = latest.forwarder.expected;
+  const end = Math.max(expected, Math.min(expected + 4, 50));
+  try {
+    const res = await api("/api/send", {
+      path: $("in-path").value,
+      seqs: `${expected}-${end}`,
+      payload: $("in-payload").value,
+      round: latest.forwarder.round,
+    });
+    toast(`按序补发 ${expected}–${end}`, "ok");
+    await refresh();
+  } catch (err) {
+    toast(err.message, "err");
+  }
+});
+$("[data-quick-a]").addEventListener("click", () => { $("in-seqs").value = "1,2,3,4,5"; });
+$("[data-quick-b]").addEventListener("click", () => { $("in-seqs").value = "3,1,2,5,4"; });
+$("btn-clear-events").addEventListener("click", () =>
+  action("/api/events/clear", {}, "事件日志已清空"));
+$("btn-reset").addEventListener("click", () => {
+  if (!confirm("重置演练？将清空轮次、统计、缺号记录和下游实收明细。")) return;
+  action("/api/demo/reset", {}, "演练状态已重置");
+});
+
+refresh();
+setInterval(refresh, 500);
+</script>
+</body>
+</html>
