@@ -246,6 +246,22 @@ class CoreTest(unittest.TestCase):
         seqs = [p["seq"] for p in self.snapshot()["pending"]]
         self.assertEqual(seqs, [3, 5, 7])
 
+    def test_wait_remaining_counts_down_and_clears(self):
+        # 无等待：返回 None，调度线程应无限期阻塞。
+        self.assertIsNone(self.core.wait_remaining())
+        self.send(2)  # 缺 1，进入等待（setUp 里 gap_timeout=1.0）
+        remaining = self.core.wait_remaining()
+        self.assertIsNotNone(remaining)
+        self.assertGreater(remaining, 0.0)
+        self.assertLessEqual(remaining, 1.0)
+        self.clock.advance(0.9)
+        self.assertAlmostEqual(self.core.wait_remaining(), 0.1, places=6)
+        self.clock.advance(0.2)  # 到期后剩余归 0，调度应立即 tick
+        self.assertEqual(self.core.wait_remaining(), 0.0)
+        self.core.tick()
+        self.assertIsNone(self.core.wait_remaining())
+        self.assertEqual(self.delivered, [2])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

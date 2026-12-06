@@ -21,6 +21,29 @@ MAX_PAYLOAD_CHARS = 512
 DOWNSTREAM_LIMIT = 400
 INPUT_LOG_LIMIT = 200
 
+# 上游套接字持续可读时，单批最多处理的报文条数。处理完这一批就回到调度
+# 顶部：先检查缺号是否到期，再收下游监听套接字，避免突发流量饿死下游实收。
+UPSTREAM_BATCH = 32
+# 一次缺号到期可能连续交付上百条。每转发这么多条就顺带收一次下游监听，
+# 避免下游接收缓冲在单次核心调用内被撑爆，实收因此与已交付逐条对齐。
+DOWNSTREAM_YIELD = 8
+# 尽力放大套接字缓冲，吸收突发数据报；内核会按 rmem_max/wmem_max 封顶。
+SOCKET_BUFFER_BYTES = 4 * 1024 * 1024
+
+
+def _enlarge_buffers(sock: socket.socket, *, recv: bool = False,
+                     send: bool = False) -> None:
+    if recv:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SOCKET_BUFFER_BYTES)
+        except OSError:
+            pass
+    if send:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SOCKET_BUFFER_BYTES)
+        except OSError:
+            pass
+
 
 def _send_target(bind_addr: tuple[str, int]) -> tuple[str, int]:
     """通配绑定地址不能作为目标（0.0.0.0 会发出异常数据报），改发回环。"""
@@ -149,7 +172,7 @@ class UdpDemo:
                  source_a: tuple[str, int], source_b: tuple[str, int]):
         self.recv_addr = recv_addr
         self.forward_addr = forward_addr
-        self._stop = threading.Event()
+        self._stop = threading.Event()   # 同时用于唤醒休眠中的收发线程
         self._thread: threading.Thread | None = None
         self._send_lock = threading.Lock()
 
@@ -159,12 +182,14 @@ class UdpDemo:
         # 接收端：两路共用的监控入口。
         self._recv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._recv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _enlarge_buffers(self._recv, recv=True)
         self._recv.bind(recv_addr)
         self._recv.setblocking(False)
 
         # 下游监听端：验证"实收"的旁路。
         self._down = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._down.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _enlarge_buffers(self._down, recv=True)
         self._down.bind(forward_addr)
         self._down.setblocking(False)
 
@@ -172,6 +197,7 @@ class UdpDemo:
         self._senders: dict[str, socket.socket] = {}
         for name, bind_addr in (("A", source_a), ("B", source_b)):
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            _enlarge_buffers(sock, send=True)
             sock.bind(bind_addr)
             sock.setblocking(False)
             self._senders[name] = sock
@@ -184,12 +210,26 @@ class UdpDemo:
 
         # 下游旁路发送套接字。
         self._sink = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        _enlarge_buffers(self._sink, send=True)
         self._packets_lock = threading.Lock()
         self._send_target = _send_target(recv_addr)
+
+        # 自唤醒管道：空闲休眠（select 无超时）时，stop() 也能立刻唤醒退出。
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
 
         self.sent: dict[str, int] = {"A": 0, "B": 0}
         self.send_errors = 0
         self._packets: deque[dict] = deque(maxlen=INPUT_LOG_LIMIT)
+        # 下游收包可能在引擎线程（每批上游后 / 每转发 N 条）与 Flask 线程
+        # （snapshot 触发到期交付）同时发生；用非阻塞锁避免重复进入。
+        self._down_service_lock = threading.Lock()
+        self._forwarded_since_service = 0
+        # 调度计数：便于验收"下游先收"（每批上游之后至少查一次下游）。
+        self.schedule_passes = 0
+        self.upstream_batches = 0
+        self.core_ticks = 0
 
     # ---------------------------------------------------------------- 生命周期
     def start(self) -> None:
@@ -200,38 +240,84 @@ class UdpDemo:
         self._thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop.set()   # 唤醒可能正阻塞在 select 上的收发线程
+        try:
+            self._wake_w.send(b"\x01")
+        except OSError:
+            pass
         if self._thread:
             self._thread.join(timeout=2)
-        for sock in (self._recv, self._down, self._sink, *self._senders.values()):
+        for sock in (self._recv, self._down, self._sink, self._wake_r,
+                     self._wake_w, *self._senders.values()):
             try:
                 sock.close()
             except OSError:
                 pass
 
     def _run(self) -> None:
-        socks = [self._recv, self._down]
+        socks = [self._recv, self._down, self._wake_r]
         while not self._stop.is_set():
+            self.schedule_passes += 1
+            # 1) 先结算到期缺号：等待时限已到就不再拖到下一次收包。
+            self.core.tick()
+            self.core_ticks += 1
+            # 2) 下游监听套接字每次都查，实收不会因上游突发而积压。
+            self._service_downstream()
+            # 3) 上游最多处理固定一批；只要还有报文就立刻回到顶部，
+            #    保证缺号到期与下游收包不会连续饿死。
+            if self._service_upstream():
+                continue
+            # 4) 两端都没包：有缺号待等就睡到到期，否则无限期阻塞，
+            #    直到上游/下游/唤醒管道任一可读；网页无人访问也照此推进。
+            timeout = self.core.wait_remaining()
             try:
-                readable, _, _ = select.select(socks, [], [], 0.005)
+                readable, _, _ = select.select(socks, [], [], timeout)
             except (OSError, ValueError):
                 break
             for sock in readable:
-                self._drain_socket(sock)
+                if sock is self._down:
+                    self._service_downstream()
+                elif sock is self._recv:
+                    self._service_upstream()
+                else:
+                    # 唤醒管道：stop() 已置位时下一轮循环自然退出。
+                    try:
+                        self._wake_r.recv(64)
+                    except OSError:
+                        pass
             self.core.tick()
+            self.core_ticks += 1
+        self._service_downstream()  # 退出前把已到下游的报文记完
 
-    def _drain_socket(self, sock: socket.socket) -> None:
-        while True:
-            try:
-                data, addr = sock.recvfrom(65535)
-            except BlockingIOError:
-                return
-            except OSError:
-                return
-            if sock is self._down:
+    def _service_downstream(self) -> int:
+        """收空下游套接字，返回本次收下的条数（并发调用时后来者直接返回 0）。"""
+        if not self._down_service_lock.acquire(blocking=False):
+            return 0
+        try:
+            count = 0
+            while True:
+                try:
+                    data, addr = self._down.recvfrom(65535)
+                except (BlockingIOError, OSError):
+                    return count
                 self.listener.record(data, addr)
-            else:
-                self._receive_upstream(data, addr)
+                count += 1
+        finally:
+            self._down_service_lock.release()
+
+    def _service_upstream(self, budget: int = UPSTREAM_BATCH) -> int:
+        """至多处理 budget 条上游报文，返回已处理条数；0 表示套接字已空。"""
+        count = 0
+        while count < budget:
+            try:
+                data, addr = self._recv.recvfrom(65535)
+            except (BlockingIOError, OSError):
+                break
+            self._receive_upstream(data, addr)
+            count += 1
+        if count:
+            self.upstream_batches += 1
+        return count
 
     def _receive_upstream(self, data: bytes, addr: tuple[str, int]) -> None:
         parsed, reason = _parse_upstream(data)
@@ -301,6 +387,12 @@ class UdpDemo:
         raw = json.dumps(packet, ensure_ascii=False).encode("utf-8")
         with self._send_lock:
             self._sink.sendto(raw, self.forward_addr)
+        # 缺号到期时核心可能一口气交付上百条；每转发 DOWNSTREAM_YIELD 条
+        # 就顺手收一次下游监听套接字，避免单次核心调用撑爆下游接收缓冲。
+        self._forwarded_since_service += 1
+        if self._forwarded_since_service >= DOWNSTREAM_YIELD:
+            self._forwarded_since_service = 0
+            self._service_downstream()
 
     # ---------------------------------------------------------------- 快照
     def snapshot(self) -> dict:
@@ -320,6 +412,13 @@ class UdpDemo:
                 "send_errors": self.send_errors,
             },
             "recent_input": recent,
+            "schedule": {
+                "upstream_batch": UPSTREAM_BATCH,
+                "downstream_yield": DOWNSTREAM_YIELD,
+                "passes": self.schedule_passes,
+                "upstream_batches": self.upstream_batches,
+                "ticks": self.core_ticks,
+            },
         }
 
     def configure(self, **kwargs) -> None:

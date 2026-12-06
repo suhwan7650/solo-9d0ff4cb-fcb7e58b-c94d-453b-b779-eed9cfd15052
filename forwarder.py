@@ -274,6 +274,16 @@ class ReorderForwarder:
         with self._lock:
             return self._expire_due()
 
+    def wait_remaining(self) -> float | None:
+        """距最近一次缺号等待到期还有多少秒；无等待时返回 None。
+
+        收发调度据此决定休眠时长：没有待等缺号就阻塞，有则按剩余时限唤醒。
+        """
+        with self._lock:
+            if not self._waiting or self._wait_deadline is None:
+                return None
+            return max(0.0, self._wait_deadline - self._clock())
+
     def _expire_due(self) -> bool:
         if not self._waiting or not self._buffer or self._wait_deadline is None:
             return False

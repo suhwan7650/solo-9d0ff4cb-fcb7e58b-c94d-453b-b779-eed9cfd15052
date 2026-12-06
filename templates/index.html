@@ -369,7 +369,8 @@ function render(state) {
   const f = state.forwarder, cfg = f.config, st = f.stats;
   $("endpoints").textContent =
     `接收端 ${state.endpoints.receive} ← A ${state.endpoints.sources.A} / B ${state.endpoints.sources.B}` +
-    ` · 下游监听 ${state.endpoints.forward}`;
+    ` · 下游监听 ${state.endpoints.forward}` +
+    ` · 调度：上游每批 ≤ ${state.schedule.upstream_batch} 条后查下游，空闲休眠`;
 
   $("s-round").textContent = f.active ? `第 ${f.round} 轮` : (f.round ? `第 ${f.round} 轮（已结束）` : "未开始");
   $("s-expected").textContent = f.active ? f.expected : "—";
